@@ -111,6 +111,109 @@ fn short_and_full_names_find_a_namespaced_ruby_class() {
 }
 
 #[test]
+fn scoped_symbol_uses_the_first_matching_name_tier_before_pagination() {
+    let project = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    for (path, content) in [
+        ("outside.rb", "class Probe\nend\n"),
+        (
+            "prefix.rb",
+            "class ProbeAlpha\nend\nclass ProbeBeta\nend\n",
+        ),
+        (
+            "suffix.rb",
+            "class Area::Probe\nend\nclass ProbeAlpha\nend\n",
+        ),
+        (
+            "exact.rb",
+            "class Probe\nend\nclass Area::Probe\nend\nclass ProbeAlpha\nend\n",
+        ),
+        (
+            "kind.go",
+            "package fixture\nfunc Probe() {}\ntype ProbeAlpha struct {}\ntype ProbeBeta struct {}\n",
+        ),
+    ] {
+        fs::write(project.path().join(path), content).unwrap();
+    }
+    run(project.path(), cache.path(), &["rebuild"]);
+
+    for (file, kind, expected_total, expected_names) in [
+        ("prefix.rb", None, 2, &["ProbeAlpha", "ProbeBeta"][..]),
+        ("suffix.rb", None, 1, &["Area::Probe"][..]),
+        ("exact.rb", None, 1, &["Probe"][..]),
+        (
+            "kind.go",
+            Some("class"),
+            2,
+            &["ProbeAlpha", "ProbeBeta"][..],
+        ),
+    ] {
+        let mut args = vec![
+            "--format",
+            "json",
+            "symbol",
+            "Probe",
+            "--in-file",
+            file,
+            "--limit",
+            "1",
+        ];
+        if let Some(kind) = kind {
+            args.extend_from_slice(&["--type", kind]);
+        }
+        let output = run(project.path(), cache.path(), &args);
+        let page: serde_json::Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(page["schema_version"], 2, "{file}: {page}");
+        assert_eq!(
+            page["pagination"]["total"], expected_total,
+            "{file}: {page}"
+        );
+        assert_eq!(page["pagination"]["returned"], 1, "{file}: {page}");
+        assert_eq!(
+            page["pagination"]["truncated"],
+            expected_total > 1,
+            "{file}: {page}"
+        );
+        let items = page["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{file}: {page}");
+        assert!(
+            expected_names.contains(&items[0]["name"].as_str().unwrap()),
+            "{file}: {page}"
+        );
+        assert!(
+            items[0]["path"].as_str().unwrap().ends_with(file),
+            "{file}: {page}"
+        );
+    }
+}
+
+#[test]
+fn scoped_hierarchy_prefers_an_exact_interface_over_a_class_prefix() {
+    let project = TempDir::new().unwrap();
+    let cache = TempDir::new().unwrap();
+    fs::write(
+        project.path().join("types.ts"),
+        "interface Probe {}\nclass ProbeFactory {}\n",
+    )
+    .unwrap();
+    run(project.path(), cache.path(), &["rebuild"]);
+
+    let hierarchy = run(
+        project.path(),
+        cache.path(),
+        &["hierarchy", "Probe", "--in-file", "types.ts"],
+    );
+    assert!(
+        hierarchy.starts_with("Hierarchy for 'Probe':"),
+        "{hierarchy}"
+    );
+    assert!(
+        !hierarchy.contains("Hierarchy for 'ProbeFactory':"),
+        "{hierarchy}"
+    );
+}
+
+#[test]
 fn usages_of_a_full_name_read_the_lines_that_spell_it_out() {
     let (project, cache) = ruby_project();
     let run = |args: &[&str]| run(project.path(), cache.path(), args);

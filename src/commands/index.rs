@@ -774,7 +774,7 @@ pub fn cmd_symbol(
         } else {
             let total = db::count_symbols_by_name_scoped(&conn, name, kind, scope, false)?;
             (
-                db::find_symbols_by_name_scoped(&conn, name, kind, limit, scope)?,
+                db::find_symbols_for_name_search(&conn, name, kind, limit, scope)?,
                 total,
             )
         }
