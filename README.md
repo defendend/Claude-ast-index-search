@@ -748,6 +748,9 @@ exclude:
 
 ### 3.57.0
 
+- `symbol --in-file` and `symbol --module` now return prefix matches when
+  a bare name has no exact or last-segment match in scope, keeping results
+  consistent with the pagination total.
 - **Detect Python projects that have no `pyproject.toml`** — `detect-stacks`,
   `/initialize`, `stats` and `map` now recognise pip-tools / uv / pipenv /
   poetry projects by `Pipfile`, `Pipfile.lock` and `poetry.lock` anywhere in

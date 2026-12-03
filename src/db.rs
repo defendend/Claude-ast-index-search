@@ -6788,48 +6788,45 @@ pub fn find_symbols_by_name(
             .collect::<Result<Vec<_>, _>>()?
     };
 
-    if results.is_empty() {
-        let namespaced =
-            find_by_last_segment(conn, name, kind, false, limit, &SearchScope::none())?;
-        if !namespaced.is_empty() {
-            return Ok(namespaced);
-        }
-    }
-
-    // If no exact match, try prefix match
-    if results.is_empty() {
-        let pattern = format!("{}%", name);
-        let prefix_query = if kind.is_some() {
-            r#"
-            SELECT s.name, s.qualified_name, s.kind, s.line, s.signature, f.path, f.root_path, s.end_line
-            FROM symbols s
-            JOIN files f ON s.file_id = f.id
-            WHERE s.name LIKE ?1 AND s.kind = ?2
-            ORDER BY length(s.name)
-            LIMIT ?3
-            "#
-        } else {
-            r#"
-            SELECT s.name, s.qualified_name, s.kind, s.line, s.signature, f.path, f.root_path, s.end_line
-            FROM symbols s
-            JOIN files f ON s.file_id = f.id
-            WHERE s.name LIKE ?1
-            ORDER BY length(s.name)
-            LIMIT ?2
-            "#
-        };
-
-        let mut stmt = conn.prepare(prefix_query)?;
-        let results: Vec<SearchResult> = if let Some(k) = kind {
-            stmt.query_map(params![pattern, k, limit as i64], row_to_search_result)?
-                .collect::<Result<Vec<_>, _>>()?
-        } else {
-            stmt.query_map(params![pattern, limit as i64], row_to_search_result)?
-                .collect::<Result<Vec<_>, _>>()?
-        };
+    if !results.is_empty() {
         return Ok(results);
     }
+    let namespaced = find_by_last_segment(conn, name, kind, false, limit, &SearchScope::none())?;
+    if !namespaced.is_empty() {
+        return Ok(namespaced);
+    }
+    find_by_name_prefix(conn, name, kind, limit, (String::new(), Vec::new()))
+}
 
+fn find_by_name_prefix(
+    conn: &Connection,
+    name: &str,
+    kind: Option<&str>,
+    limit: usize,
+    (scope_clause, scope_params): (String, Vec<String>),
+) -> Result<Vec<SearchResult>> {
+    use rusqlite::types::Value;
+
+    let kind_clause = if kind.is_some() {
+        " AND s.kind = ?"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT s.name, s.qualified_name, s.kind, s.line, s.signature, f.path, f.root_path, s.end_line \
+         FROM symbols s JOIN files f ON s.file_id = f.id \
+         WHERE s.name LIKE ?{scope_clause}{kind_clause} ORDER BY length(s.name) LIMIT ?"
+    );
+    let mut values = vec![Value::Text(format!("{name}%"))];
+    values.extend(scope_params.into_iter().map(Value::Text));
+    if let Some(kind) = kind {
+        values.push(Value::Text(kind.to_string()));
+    }
+    values.push(Value::Integer(limit as i64));
+    let mut stmt = conn.prepare(&sql)?;
+    let results = stmt
+        .query_map(rusqlite::params_from_iter(values), row_to_search_result)?
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(results)
 }
 
@@ -8984,6 +8981,23 @@ pub fn find_symbols_by_name_scoped(
     }
 
     Ok(results)
+}
+
+/// Find symbols for a name query, including the bare-prefix fallback used by
+/// the pagination count. Hierarchy resolution keeps its scoped lookup rules.
+pub fn find_symbols_for_name_search(
+    conn: &Connection,
+    name: &str,
+    kind: Option<&str>,
+    limit: usize,
+    scope: &SearchScope,
+) -> Result<Vec<SearchResult>> {
+    let matches = find_symbols_by_name_scoped(conn, name, kind, limit, scope)?;
+    // Unscoped and qualified lookups already tried their prefix tier.
+    if !matches.is_empty() || scope.is_empty() || name.contains("::") {
+        return Ok(matches);
+    }
+    find_by_name_prefix(conn, name, kind, limit, scope.path_condition())
 }
 
 /// Find class-like symbols with scope filtering
