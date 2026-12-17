@@ -17,7 +17,7 @@ struct State {
     last_error: Option<String>,
 }
 
-fn run(root: &Path, db_path: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Output {
+fn command(root: &Path, db_path: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_ast-index"));
     command
         .current_dir(root)
@@ -25,8 +25,13 @@ fn run(root: &Path, db_path: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Ou
         .env("AST_INDEX_DISABLE_GC", "1")
         .env("NO_COLOR", "1")
         .env_remove("KOTLIN_INDEX_DB_PATH")
-        .env_remove("AST_INDEX_CACHE_DIR")
-        .args(args);
+        .env_remove("AST_INDEX_CACHE_DIR");
+    command
+}
+
+fn run(root: &Path, db_path: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Output {
+    let mut command = command(root, db_path);
+    command.args(args);
     for (key, value) in envs {
         command.env(key, value);
     }
@@ -72,10 +77,10 @@ fn read_state(db_path: &Path) -> State {
     }
 }
 
-fn expire_worker_claim(db_path: &Path) {
+fn set_claim_time(db_path: &Path, millis: u64) {
     let path = state_path(db_path);
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    value["worker_claimed_at_ms"] = serde_json::json!(0);
+    value["worker_claimed_at_ms"] = serde_json::json!(millis);
     fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
 }
 
@@ -277,6 +282,81 @@ fn first_reader_waits_for_the_pending_generation() {
 }
 
 #[test]
+fn invalid_worker_lock_does_not_publish_a_pending_request() {
+    let temp = TempDir::new().unwrap();
+    let (root, db) = project(&temp, "bad-lock");
+    let lock = db.with_extension("db.update-worker-v1.lock");
+    if lock.exists() {
+        fs::remove_file(&lock).unwrap();
+    }
+    fs::create_dir(&lock).unwrap();
+    let initial = fs::read(state_path(&db)).unwrap();
+    for args in [&["update"][..], &["update", "--background"]] {
+        let output = run(&root, &db, args, &[]);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("worker lock"));
+        assert_eq!(fs::read(state_path(&db)).unwrap(), initial);
+        assert!(wait_reader(&root, &db).status.success());
+    }
+}
+
+#[test]
+fn interrupted_worker_blocks_stale_reads_until_one_explicit_update() {
+    let temp = TempDir::new().unwrap();
+    let (root, db) = project(&temp, "interrupted");
+    fs::write(root.join("src/added.rs"), "pub fn after_retry() {}\n").unwrap();
+    let started = temp.path().join("started");
+    let mut worker = command(&root, &db)
+        .env("AST_INDEX_TEST_UPDATE_STARTED_FILE", &started)
+        .env("AST_INDEX_TEST_UPDATE_DELAY_MS", "30000")
+        .arg("update")
+        .spawn()
+        .unwrap();
+    wait_for_file(&started);
+    let timeout = [("AST_INDEX_UPDATE_WAIT_TIMEOUT_MS", Path::new("0"))];
+    let busy = run(&root, &db, &["stats"], &timeout);
+    worker.kill().unwrap();
+    worker.wait().unwrap();
+
+    assert!(!busy.status.success());
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("timed out"));
+    assert!(String::from_utf8_lossy(&busy.stderr).contains("worker is active"));
+    // a confirmed start must override launch grace even if the clock moves back
+    set_claim_time(&db, u64::MAX);
+    let pending = fs::read(state_path(&db)).unwrap();
+    let probe = fs::File::open(db.with_extension("db.update-worker-v1.lock")).unwrap();
+    fs2::FileExt::lock_shared(&probe).unwrap();
+    for args in [&["stats"][..], &["symbol", "initial"]] {
+        let began = Instant::now();
+        let reader = run(
+            &root,
+            &db,
+            args,
+            &[("AST_INDEX_UPDATE_WAIT_TIMEOUT_MS", Path::new("5000"))],
+        );
+        assert!(began.elapsed() < Duration::from_secs(5));
+        assert!(!reader.status.success());
+        assert!(reader.stdout.is_empty());
+        let error = String::from_utf8_lossy(&reader.stderr);
+        assert!(error.contains("interrupted"), "{error}");
+        assert!(error.contains("ast-index update"), "{error}");
+        assert_eq!(fs::read(state_path(&db)).unwrap(), pending);
+    }
+    drop(probe);
+
+    let retry = run(&root, &db, &["update"], &timeout);
+    assert!(retry.status.success(), "{retry:?}");
+    let state = read_state(&db);
+    assert_eq!(state.requested_generation, 2);
+    assert_eq!(state.completed_generation, 2);
+    assert_eq!(state.worker_launches, 2);
+    assert_eq!(state.successful_cycles, 1);
+    let reader = run(&root, &db, &["symbol", "after_retry"], &[]);
+    assert!(reader.status.success());
+    assert!(String::from_utf8_lossy(&reader.stdout).contains("after_retry"));
+}
+
+#[test]
 fn worker_handoff_cannot_lose_request_at_exit_barrier() {
     let temp = TempDir::new().unwrap();
     let (root, db) = project(&temp, "handoff");
@@ -373,7 +453,19 @@ fn worker_killed_before_lock_is_recovered_by_the_next_request() {
         ],
     );
     wait_for_file(&before_lock);
-    expire_worker_claim(&db);
+    let lock = db.with_extension("db.update-worker-v1.lock");
+    fs::remove_file(&lock).unwrap();
+    // keep the unacknowledged claim within grace regardless of test speed
+    set_claim_time(&db, u64::MAX);
+    let timeout = [("AST_INDEX_UPDATE_WAIT_TIMEOUT_MS", Path::new("0"))];
+    let starting = run(&root, &db, &["stats"], &timeout);
+    assert!(!starting.status.success());
+    assert!(String::from_utf8_lossy(&starting.stderr).contains("worker is starting"));
+    assert!(!lock.exists());
+    set_claim_time(&db, 0);
+    let abandoned = run(&root, &db, &["stats"], &timeout);
+    assert!(!abandoned.status.success());
+    assert!(String::from_utf8_lossy(&abandoned.stderr).contains("ast-index update"));
     queue(&root, &db, 0, &[]);
     assert!(wait_reader(&root, &db).status.success());
     let state = read_state(&db);
@@ -423,7 +515,7 @@ fn failed_old_launcher_cannot_clear_a_newer_recovered_claim() {
         .spawn()
         .unwrap();
     wait_for_file(&launch_started);
-    expire_worker_claim(&db);
+    set_claim_time(&db, 0);
     queue(&root, &db, 0, &[]);
     assert!(!first.wait().unwrap().success());
     assert!(wait_reader(&root, &db).status.success());
@@ -432,4 +524,42 @@ fn failed_old_launcher_cannot_clear_a_newer_recovered_claim() {
     assert_eq!(state.completed_generation, 2);
     assert_eq!(state.worker_launches, 2);
     assert!(state.last_error.is_none());
+}
+
+#[test]
+fn update_reports_binary_inputs_and_keeps_real_failures_visible_until_repaired() {
+    let temp = TempDir::new().unwrap();
+    let (root, db_path) = project(&temp, "mixed");
+    let source = root.join("broken.ts");
+    fs::write(&source, b"// invalid text: caf\xe9\n\x1a").unwrap();
+    fs::write(root.join("audio.ts"), [0x47, 0, 0xff]).unwrap();
+    fs::write(root.join("model.proto"), "message Working {}\n").unwrap();
+    let update = || run(&root, &db_path, &["update"], &[]);
+    let dirty = || {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        ast_index::db::has_index_update_dirty(&conn).unwrap()
+    };
+    let mixed = update();
+    assert!(mixed.status.success());
+    let diagnostics = String::from_utf8_lossy(&mixed.stderr);
+    assert!(diagnostics.contains("1 binary"), "{diagnostics}");
+    assert!(diagnostics.contains("broken.ts"), "{diagnostics}");
+    assert!(diagnostics.contains("incomplete update"), "{diagnostics}");
+    assert!(dirty());
+    let healthy = run(&root, &db_path, &["symbol", "Working"], &[]);
+    assert!(healthy.status.success());
+    assert!(String::from_utf8_lossy(&healthy.stdout).contains("model.proto"));
+    let retry = update();
+    let diagnostics = String::from_utf8_lossy(&retry.stderr);
+    assert!(diagnostics.contains("Found 1 new/changed"), "{diagnostics}");
+    assert!(!String::from_utf8_lossy(&retry.stdout).contains("Index is up to date"));
+    assert!(dirty());
+
+    fs::write(&source, "export class Repaired {}\n").unwrap();
+    assert!(update().status.success());
+    assert!(!dirty());
+    let clean = update();
+    assert!(clean.status.success());
+    assert!(String::from_utf8_lossy(&clean.stderr).contains("Found 0 new/changed"));
+    assert!(String::from_utf8_lossy(&clean.stdout).contains("Index is up to date"));
 }

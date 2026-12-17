@@ -2338,24 +2338,31 @@ fn write_update_state_file(path: &Path, state: &UpdateCoordinatorState) -> Resul
 
 fn with_locked_update_state<T>(
     project_root: &Path,
-    update: impl FnOnce(&mut UpdateCoordinatorState) -> Result<T>,
+    update: impl FnOnce(&mut UpdateCoordinatorState, &Path) -> Result<T>,
 ) -> Result<T> {
-    let (state_path, lock_path, _, _lease) = update_coordinator_paths(project_root)?;
+    let (state_path, lock_path, worker_path, _lease) = update_coordinator_paths(project_root)?;
     let lock = open_lock_file(&lock_path)?;
     fs2::FileExt::lock_exclusive(&lock)
         .with_context(|| format!("failed to lock update state {}", lock_path.display()))?;
     let mut state = read_update_state_file(&state_path)?;
-    let result = update(&mut state)?;
+    let result = update(&mut state, &worker_path)?;
     write_update_state_file(&state_path, &state)?;
     Ok(result)
 }
 
-pub fn read_update_coordinator_state(project_root: &Path) -> Result<UpdateCoordinatorState> {
-    let (state_path, lock_path, _, _lease) = update_coordinator_paths(project_root)?;
-    let lock = open_lock_file(&lock_path)?;
+fn read_locked_update_state(
+    state_path: &Path,
+    lock_path: &Path,
+) -> Result<(UpdateCoordinatorState, File)> {
+    let lock = open_lock_file(lock_path)?;
     fs2::FileExt::lock_shared(&lock)
         .with_context(|| format!("failed to lock update state {}", lock_path.display()))?;
-    read_update_state_file(&state_path)
+    Ok((read_update_state_file(state_path)?, lock))
+}
+
+pub fn read_update_coordinator_state(project_root: &Path) -> Result<UpdateCoordinatorState> {
+    let (state_path, lock_path, _, _lease) = update_coordinator_paths(project_root)?;
+    Ok(read_locked_update_state(&state_path, &lock_path)?.0)
 }
 
 pub struct UpdateRequest {
@@ -2363,34 +2370,41 @@ pub struct UpdateRequest {
     pub claim_token: Option<u64>,
 }
 
+fn worker_is_starting(state: &UpdateCoordinatorState) -> bool {
+    state.worker_claim.is_some()
+        && state.worker_started_claim != state.worker_claim
+        && state
+            .worker_claimed_at_ms
+            .is_some_and(|claimed| unix_time_millis().saturating_sub(claimed) < 1_000)
+}
+
+fn claim_update_worker(
+    state: &mut UpdateCoordinatorState,
+    worker_path: &Path,
+) -> Result<Option<u64>> {
+    // validate the lock before publishing a request, even on the first launch
+    let active = worker_lock_held(worker_path, true)?;
+    if state.worker_claim.is_some() && (active || worker_is_starting(state)) {
+        return Ok(None);
+    }
+    let token = state.worker_launches.saturating_add(1);
+    state.worker_scheduled = true;
+    state.worker_launches = token;
+    state.worker_claim = Some(token);
+    state.worker_started_claim = None;
+    state.worker_claimed_at_ms = Some(unix_time_millis());
+    Ok(Some(token))
+}
+
 pub fn request_update_generation(project_root: &Path) -> Result<UpdateRequest> {
-    let worker_active = is_update_worker_active(project_root)?;
-    with_locked_update_state(project_root, |state| {
+    with_locked_update_state(project_root, |state, worker_path| {
         state.requested_generation = state
             .requested_generation
             .checked_add(1)
             .context("update generation counter overflow")?;
-        let now = unix_time_millis();
-        let claim_is_live = state.worker_claim.is_some()
-            && (worker_active
-                || state
-                    .worker_claimed_at_ms
-                    .map(|claimed| now.saturating_sub(claimed) < 1_000)
-                    .unwrap_or(false));
-        let claim_token = if claim_is_live {
-            None
-        } else {
-            let token = state.worker_launches.saturating_add(1);
-            state.worker_scheduled = true;
-            state.worker_launches = token;
-            state.worker_claim = Some(token);
-            state.worker_started_claim = None;
-            state.worker_claimed_at_ms = Some(now);
-            Some(token)
-        };
         Ok(UpdateRequest {
             generation: state.requested_generation,
-            claim_token,
+            claim_token: claim_update_worker(state, worker_path)?,
         })
     })
 }
@@ -2405,33 +2419,16 @@ fn unix_time_millis() -> u64 {
 }
 
 pub fn claim_pending_update_worker(project_root: &Path) -> Result<Option<u64>> {
-    let worker_active = is_update_worker_active(project_root)?;
-    with_locked_update_state(project_root, |state| {
+    with_locked_update_state(project_root, |state, worker_path| {
         if state.requested_generation <= state.completed_generation {
             return Ok(None);
         }
-        let now = unix_time_millis();
-        let claim_is_live = state.worker_claim.is_some()
-            && (worker_active
-                || state
-                    .worker_claimed_at_ms
-                    .map(|claimed| now.saturating_sub(claimed) < 1_000)
-                    .unwrap_or(false));
-        if claim_is_live {
-            return Ok(None);
-        }
-        let token = state.worker_launches.saturating_add(1);
-        state.worker_scheduled = true;
-        state.worker_launches = token;
-        state.worker_claim = Some(token);
-        state.worker_started_claim = None;
-        state.worker_claimed_at_ms = Some(now);
-        Ok(Some(token))
+        claim_update_worker(state, worker_path)
     })
 }
 
 pub fn acknowledge_update_worker_start(project_root: &Path, token: u64) -> Result<bool> {
-    with_locked_update_state(project_root, |state| {
+    with_locked_update_state(project_root, |state, _| {
         if state.worker_claim != Some(token) {
             return Ok(false);
         }
@@ -2441,7 +2438,7 @@ pub fn acknowledge_update_worker_start(project_root: &Path, token: u64) -> Resul
 }
 
 pub fn finish_update_worker_if_idle(project_root: &Path, token: u64) -> Result<bool> {
-    with_locked_update_state(project_root, |state| {
+    with_locked_update_state(project_root, |state, _| {
         if state.requested_generation > state.completed_generation {
             return Ok(false);
         }
@@ -2453,7 +2450,7 @@ pub fn finish_update_worker_if_idle(project_root: &Path, token: u64) -> Result<b
 }
 
 pub fn clear_update_worker_schedule(project_root: &Path, token: u64) -> Result<()> {
-    with_locked_update_state(project_root, |state| {
+    with_locked_update_state(project_root, |state, _| {
         if state.worker_claim == Some(token) {
             clear_worker_claim(state);
         }
@@ -2474,7 +2471,7 @@ pub fn record_update_failure_and_finish(
     generation: u64,
     error: &anyhow::Error,
 ) -> Result<bool> {
-    with_locked_update_state(project_root, |state| {
+    with_locked_update_state(project_root, |state, _| {
         state.last_error = Some(format!("{error:#}"));
         state.last_failure_generation = Some(generation);
         if state.requested_generation > generation {
@@ -2488,7 +2485,7 @@ pub fn record_update_failure_and_finish(
 }
 
 pub fn complete_update_generation(project_root: &Path, generation: u64) -> Result<()> {
-    with_locked_update_state(project_root, |state| {
+    with_locked_update_state(project_root, |state, _| {
         state.completed_generation = state
             .completed_generation
             .max(generation.min(state.requested_generation));
@@ -2500,7 +2497,7 @@ pub fn complete_update_generation(project_root: &Path, generation: u64) -> Resul
 }
 
 pub fn acknowledge_full_refresh(project_root: &Path, generation: u64) -> Result<()> {
-    with_locked_update_state(project_root, |state| {
+    with_locked_update_state(project_root, |state, _| {
         state.completed_generation = state
             .completed_generation
             .max(generation.min(state.requested_generation));
@@ -2526,7 +2523,7 @@ pub fn fail_update_generation(
     generation: u64,
     error: &anyhow::Error,
 ) -> Result<()> {
-    with_locked_update_state(project_root, |state| {
+    with_locked_update_state(project_root, |state, _| {
         if generation <= state.completed_generation {
             return Ok(());
         }
@@ -2544,7 +2541,12 @@ pub struct UpdateWorkerLock {
 pub fn try_acquire_update_worker(project_root: &Path) -> Result<Option<UpdateWorkerLock>> {
     let (_state_path, _state_lock_path, worker_lock_path, lease) =
         update_coordinator_paths(project_root)?;
-    let file = open_lock_file(&worker_lock_path)?;
+    let file = open_update_worker_lock(&worker_lock_path, true).with_context(|| {
+        format!(
+            "failed to open update worker lock {}",
+            worker_lock_path.display()
+        )
+    })?;
     match fs2::FileExt::try_lock_exclusive(&file) {
         Ok(()) => Ok(Some(UpdateWorkerLock {
             _file: file,
@@ -2560,8 +2562,35 @@ pub fn try_acquire_update_worker(project_root: &Path) -> Result<Option<UpdateWor
     }
 }
 
+fn open_update_worker_lock(path: &Path, create: bool) -> std::io::Result<File> {
+    open_regular_lock_file(
+        path,
+        OpenOptions::new().read(true).write(create).create(create),
+    )
+}
+
+fn worker_lock_held(path: &Path, create: bool) -> Result<bool> {
+    // a shared, nonblocking probe cannot mistake another reader for a worker
+    // or deadlock with a worker waiting to publish its state
+    let file = match open_update_worker_lock(path, create) {
+        Ok(file) => file,
+        Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to open update worker lock {}", path.display()))
+        }
+    };
+    match fs2::FileExt::try_lock_shared(&file) {
+        Ok(()) => Ok(false),
+        Err(error) if lock_is_contended(&error) => Ok(true),
+        Err(error) => Err(error)
+            .with_context(|| format!("failed to probe update worker lock {}", path.display())),
+    }
+}
+
 pub fn is_update_worker_active(project_root: &Path) -> Result<bool> {
-    Ok(try_acquire_update_worker(project_root)?.is_none())
+    let (_, _, worker_path, _lease) = update_coordinator_paths(project_root)?;
+    worker_lock_held(&worker_path, false)
 }
 
 pub fn wait_for_update_generation(
@@ -2573,14 +2602,18 @@ pub fn wait_for_update_generation(
         return Ok(());
     }
     let started = Instant::now();
+    let (state_path, lock_path, worker_path, _lease) = update_coordinator_paths(project_root)?;
     loop {
-        let state = read_update_coordinator_state(project_root)?;
+        // keep the state stable across the probe so a worker completing and
+        // releasing its lock cannot look like an interrupted generation
+        let (state, lock) = read_locked_update_state(&state_path, &lock_path)?;
         if state.completed_generation >= generation {
             return Ok(());
         }
-        if state.last_failure_generation.unwrap_or(0) >= generation
+        let active = worker_lock_held(&worker_path, false)?;
+        if !active
             && state.worker_claim.is_none()
-            && !is_update_worker_active(project_root)?
+            && state.last_failure_generation.unwrap_or(0) >= generation
         {
             anyhow::bail!(
                 "background index update generation {} failed and remains pending: {}",
@@ -2591,15 +2624,33 @@ pub fn wait_for_update_generation(
                     .unwrap_or("unknown update failure")
             );
         }
-        if started.elapsed() >= timeout {
+        if !active
+            && state.worker_claim.is_some()
+            && state.worker_started_claim == state.worker_claim
+        {
             anyhow::bail!(
-                "timed out after {} ms waiting for background index update generation {} (completed {}, requested {})",
+                "index update generation {} was interrupted and remains pending. Run 'ast-index update' to retry.",
+                generation
+            );
+        }
+        if started.elapsed() >= timeout {
+            let status = if active {
+                "worker is active"
+            } else if worker_is_starting(&state) {
+                "worker is starting"
+            } else {
+                "no active worker. Run 'ast-index update' to retry"
+            };
+            anyhow::bail!(
+                "timed out after {} ms waiting for background index update generation {} (completed {}, requested {}): {}",
                 timeout.as_millis(),
                 generation,
                 state.completed_generation,
-                state.requested_generation
+                state.requested_generation,
+                status
             );
         }
+        drop(lock);
         std::thread::sleep(Duration::from_millis(25));
     }
 }
@@ -2841,8 +2892,13 @@ fn cache_entry_is_absent(path: &Path) -> bool {
 }
 
 fn open_lease_lock_for_removal(path: &Path, create: bool) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(create);
+    open_regular_lock_file(
+        path,
+        OpenOptions::new().read(true).write(true).create(create),
+    )
+}
+
+fn open_regular_lock_file(path: &Path, options: &mut OpenOptions) -> std::io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -2859,10 +2915,7 @@ fn open_lease_lock_for_removal(path: &Path, create: bool) -> std::io::Result<Fil
     if file.metadata()?.file_type().is_file() {
         Ok(file)
     } else {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "lease lock is not a regular file",
-        ))
+        Err(std::io::Error::other("lock is not a regular file"))
     }
 }
 

@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::LazyLock;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::db;
 use crate::minified;
@@ -1285,6 +1285,79 @@ pub fn literal_word_runs(literal: &str) -> Vec<String> {
         .collect()
 }
 
+// keep following links to individual files without walking linked directories
+fn is_source_file(entry: &ignore::DirEntry) -> bool {
+    entry.file_type().is_some_and(|ty| {
+        // a failed stat must reach the parser, or update would delete the old row
+        ty.is_file()
+            || (ty.is_symlink() && fs::metadata(entry.path()).map_or(true, |m| m.is_file()))
+    })
+}
+
+#[derive(Default)]
+struct ParseDiagnostics {
+    binary: AtomicUsize,
+    failures: Mutex<(usize, Option<String>)>,
+}
+
+impl ParseDiagnostics {
+    // only classify bytes after a successful read and failed UTF-8 decoding
+    // invalid text alone must still surface as a failure and be retried
+    fn read_source(&self, path: &Path, size: i64) -> Result<Option<String>> {
+        if size as u64 > max_file_size_bytes() {
+            return Ok(None);
+        }
+        let bytes = fs::read(path)?;
+        match String::from_utf8(bytes) {
+            Ok(text) => Ok(Some(text)),
+            Err(error) => {
+                let bytes = error.as_bytes();
+                // a single stray control (e.g. DOS EOF) can occur in legacy text
+                let controls = bytes
+                    .iter()
+                    .filter(|b| b.is_ascii_control() && !b.is_ascii_whitespace())
+                    .count();
+                let binary = bytes.contains(&0) || (controls >= 2 && controls * 20 >= bytes.len());
+                // MPEG transport streams share the TypeScript extension
+                let transport_stream = path.extension().is_some_and(|ext| ext == "ts")
+                    && bytes.len() >= 3 * 188
+                    && bytes.len().is_multiple_of(188)
+                    && bytes.iter().step_by(188).all(|&sync| sync == 0x47);
+                if !binary && !transport_stream {
+                    return Err(error.utf8_error().into());
+                }
+                self.binary.fetch_add(1, Ordering::Relaxed);
+                Ok(None)
+            }
+        }
+    }
+
+    fn capture<T>(&self, path: &Path, result: Result<T>) -> Option<T> {
+        match result {
+            Ok(value) => Some(value),
+            Err(error) => {
+                let mut failures = self.failures.lock().unwrap();
+                failures.0 += 1;
+                failures
+                    .1
+                    .get_or_insert_with(|| format!("{path:?}: {error:#}"));
+                None
+            }
+        }
+    }
+
+    fn report(self, progress: bool) {
+        let binary = self.binary.into_inner();
+        if progress && binary > 0 {
+            eprintln!("Recorded metadata only for {binary} binary file(s)");
+        }
+        let (count, example) = self.failures.into_inner().unwrap();
+        if let Some(example) = example {
+            eprintln!("Warning: failed to index {count} file(s), e.g. {example}");
+        }
+    }
+}
+
 /// File scheduled by incremental update.
 enum PendingUpdateFile {
     Regular {
@@ -1303,7 +1376,12 @@ enum PendingUpdateFile {
 /// minified file, which stays out of the index altogether.
 #[cfg(test)]
 fn parse_file(root: &Path, file_path: &Path) -> Result<Option<ParsedFile>> {
-    parse_file_keyed(root, &db::normalize_root_for_storage(root), file_path)
+    parse_file_keyed(
+        root,
+        &db::normalize_root_for_storage(root),
+        file_path,
+        &ParseDiagnostics::default(),
+    )
 }
 
 /// [`parse_file`] with the storage key of `root` computed by the caller.
@@ -1313,15 +1391,16 @@ fn parse_file_keyed(
     root: &Path,
     root_key: &str,
     file_path: &Path,
+    diagnostics: &ParseDiagnostics,
 ) -> Result<Option<ParsedFile>> {
     if minified::skip_by_name(file_path) {
         return Ok(None);
     }
     let metadata = fs::metadata(file_path)?;
-    let mtime = metadata
+    let modified = metadata
         .modified()?
-        .duration_since(SystemTime::UNIX_EPOCH)?
-        .as_secs() as i64;
+        .duration_since(SystemTime::UNIX_EPOCH)?;
+    let mtime = modified.as_secs() as i64;
     let size = metadata.len() as i64;
     let root_path = root_key.to_string();
 
@@ -1331,27 +1410,23 @@ fn parse_file_keyed(
         .to_string_lossy()
         .to_string();
 
-    // Skip files larger than the configured cap (likely generated/minified).
-    // Recorded in `files` so `update` still notices on-disk changes, but
-    // never read into memory or parsed — that's how a single 200 MB vendor
-    // bundle used to push rebuild to 20+ GB RSS.
-    if (size as u64) > max_file_size_bytes() {
+    // track oversized and binary files by metadata so updates notice replacements
+    // without parsing unchanged data or keeping symbols from a previous version
+    let Some(content) = diagnostics.read_source(file_path, size)? else {
         if minified::skip(file_path, None) {
             return Ok(None);
         }
         return Ok(Some(ParsedFile {
             rel_path,
             root_path,
-            mtime,
+            mtime: metadata_only_mtime(modified),
             size,
             symbols: vec![],
             qualified_names: HashMap::new(),
             refs: vec![],
             words: None,
         }));
-    }
-
-    let content = fs::read_to_string(file_path)?;
+    };
     if minified::skip(file_path, Some(content.as_bytes())) {
         return Ok(None);
     }
@@ -1537,7 +1612,7 @@ pub fn quick_file_count(root: &Path, no_ignore: bool, limit: usize) -> usize {
     let mut count = 0;
     for entry in builder.build().filter_map(|e| e.ok()) {
         if let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) {
-            if parsers::is_supported_extension(ext) {
+            if parsers::is_supported_extension(ext) && is_source_file(&entry) {
                 count += 1;
                 if count >= limit {
                     return count;
@@ -1615,7 +1690,7 @@ fn sample_parseable_files_without_ignore(walk_dir: &Path, limit: usize) -> Vec<P
     for entry in builder.build().filter_map(|e| e.ok()) {
         let path = entry.path();
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            if parsers::is_supported_extension(ext) {
+            if parsers::is_supported_extension(ext) && is_source_file(&entry) {
                 files.push(path.to_path_buf());
                 if files.len() >= limit {
                     break;
@@ -1774,7 +1849,7 @@ fn collect_walk_entry(data: &mut CollectedWalkData, entry: &ignore::DirEntry) {
         }
     }
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        if parsers::is_supported_extension(ext) {
+        if parsers::is_supported_extension(ext) && is_source_file(entry) {
             data.files.push(path.to_path_buf());
         }
         if ext == "storyboard" || ext == "xib" {
@@ -2219,6 +2294,7 @@ fn index_directory_scoped_with_max_depth(
     let mut total_count = 0;
     let parsed_global = Arc::new(AtomicUsize::new(0));
     let minified_skipped = AtomicUsize::new(0);
+    let diagnostics = ParseDiagnostics::default();
     if verbose {
         eprintln!("[verbose] using {} threads for parsing", num_threads);
     }
@@ -2230,14 +2306,11 @@ fn index_directory_scoped_with_max_depth(
         num_threads,
         chunk_size,
         &|path: &PathBuf| {
-            let result = match parse_file_keyed(root, &root_key, path) {
-                Ok(Some(parsed)) => Some(parsed),
-                Ok(None) => {
-                    minified_skipped.fetch_add(1, Ordering::Relaxed);
-                    None
-                }
-                Err(_) => None,
-            };
+            let result = parse_file_keyed(root, &root_key, path, &diagnostics);
+            if matches!(result, Ok(None)) {
+                minified_skipped.fetch_add(1, Ordering::Relaxed);
+            }
+            let result = diagnostics.capture(path, result).flatten();
             let c = parsed_global.fetch_add(1, Ordering::Relaxed) + 1;
             if progress && c % 2000 == 0 {
                 eprintln!("Parsed {} / {} files...", c, total_files);
@@ -2259,6 +2332,7 @@ fn index_directory_scoped_with_max_depth(
         );
     }
 
+    diagnostics.report(progress);
     let minified_skipped = minified_skipped.into_inner();
     if progress && minified_skipped > 0 {
         eprintln!(
@@ -2475,25 +2549,37 @@ fn write_batch_to_db(
     Ok(())
 }
 
-/// `(mtime seconds, size)` of every path, in order; `(0, 0)` for a path that
-/// cannot be read. Stats run on the rayon pool: one by one they made the
-/// change scan of `update` wait on tens of thousands of serial syscalls.
-fn stat_mtime_size_parallel(paths: &[PathBuf]) -> Vec<(i64, i64)> {
+// use the negative range for metadata-only rows so an equal-size source
+// replacement within the same second is visible, without migrating existing
+// seconds-based rows or changing the mtime used by the text search index
+fn metadata_only_mtime(modified: Duration) -> i64 {
+    i64::try_from(modified.as_nanos()).map_or(modified.as_secs() as i64, |ns| !ns)
+}
+
+fn needs_parse(stat: Option<(Duration, i64)>, stored: Option<&(i64, i64, i64)>) -> bool {
+    let (Some((modified, size)), Some(&(_, db_mtime, db_size))) = (stat, stored) else {
+        return true;
+    };
+    let mtime = if db_mtime < 0 {
+        metadata_only_mtime(modified)
+    } else {
+        modified.as_secs() as i64
+    };
+    mtime != db_mtime || size != db_size
+}
+
+// stat in parallel and keep failures distinct from unchanged empty files
+fn stat_mtime_size_parallel(paths: &[PathBuf]) -> Vec<Option<(Duration, i64)>> {
     paths
         .par_iter()
         .map(|path| {
-            fs::metadata(path)
-                .ok()
-                .map(|metadata| {
-                    let mtime = metadata
-                        .modified()
-                        .ok()
-                        .and_then(|t| t.duration_since(std::time::SystemTime::UNIX_EPOCH).ok())
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    (mtime, metadata.len() as i64)
-                })
-                .unwrap_or((0, 0))
+            let metadata = fs::metadata(path).ok()?;
+            let modified = metadata
+                .modified()
+                .ok()?
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .ok()?;
+            Some((modified, metadata.len() as i64))
         })
         .collect()
 }
@@ -2647,7 +2733,7 @@ pub fn update_directory_incremental(
                             .and_then(|ext| ext.to_str())
                             .map(parsers::is_supported_extension)
                             .unwrap_or(false);
-                        if is_supported {
+                        if is_supported && is_source_file(&entry) {
                             let _ = tx.send(entry.into_path());
                         }
                     }
@@ -2671,7 +2757,7 @@ pub fn update_directory_incremental(
         // first sets the order changed files are written, and so their ids.
         let paths: Vec<PathBuf> = walked.into_iter().chain(schema_files).collect();
         let stats = stat_mtime_size_parallel(&paths);
-        for (file_path, (file_mtime, file_size)) in paths.into_iter().zip(stats) {
+        for (file_path, stat) in paths.into_iter().zip(stats) {
             let rel_path = file_path
                 .strip_prefix(anchor)
                 .unwrap_or(&file_path)
@@ -2687,10 +2773,7 @@ pub fn update_directory_incremental(
                 continue;
             }
 
-            let need_parse = match existing_files.get(&key) {
-                Some((_, db_mtime, db_size)) => file_mtime != *db_mtime || file_size != *db_size,
-                None => true,
-            };
+            let need_parse = needs_parse(stat, existing_files.get(&key));
             if (need_parse || check_unchanged_for_minified) && minified::skip(&file_path, None) {
                 continue;
             }
@@ -2710,20 +2793,16 @@ pub fn update_directory_incremental(
     let dts_files = collect_node_modules_dts_files(root);
     let dts_paths: Vec<PathBuf> = dts_files.iter().map(|(path, _)| path.clone()).collect();
     let dts_stats = stat_mtime_size_parallel(&dts_paths);
-    for ((file_path, rel_path), (file_mtime, file_size)) in dts_files.into_iter().zip(dts_stats) {
-        let need_parse = match existing_files.get(&(root_key.clone(), rel_path.clone())) {
-            Some((_, db_mtime, db_size)) => file_mtime != *db_mtime || file_size != *db_size,
-            None => true,
-        };
-
-        if need_parse {
+    for ((file_path, rel_path), stat) in dts_files.into_iter().zip(dts_stats) {
+        let key = (root_key.clone(), rel_path.clone());
+        if needs_parse(stat, existing_files.get(&key)) {
             files_to_parse.push(PendingUpdateFile::NodeModulesDts {
                 path: file_path,
                 rel_path: rel_path.clone(),
                 root_path: root_key.clone(),
             });
         }
-        current_paths.insert((root_key.clone(), rel_path));
+        current_paths.insert(key);
     }
 
     // 4. Find deleted files
@@ -2782,6 +2861,7 @@ pub fn update_directory_incremental(
             .build()
             .map_err(|e| anyhow::anyhow!("Failed to build thread pool: {}", e))?;
 
+        let diagnostics = ParseDiagnostics::default();
         let parsed_files: Vec<ParsedFile> = pool.install(|| {
             files_to_parse
                 .par_iter()
@@ -2791,12 +2871,17 @@ pub fn update_directory_incremental(
                             root,
                             root_key,
                             path,
-                        } => parse_file_keyed(root, root_key, path).ok().flatten(),
+                        } => diagnostics
+                            .capture(path, parse_file_keyed(root, root_key, path, &diagnostics))
+                            .flatten(),
                         PendingUpdateFile::NodeModulesDts {
                             path,
                             rel_path,
                             root_path,
-                        } => parse_dts_file(path, rel_path, root_path).ok(),
+                        } => diagnostics.capture(
+                            path,
+                            parse_dts_file(path, rel_path, root_path, &diagnostics),
+                        ),
                     };
                     let c = parsed_count_clone.fetch_add(1, Ordering::Relaxed) + 1;
                     if progress && c % 500 == 0 {
@@ -2807,6 +2892,7 @@ pub fn update_directory_incremental(
                 .collect()
         });
 
+        diagnostics.report(progress);
         let count = parsed_files.len();
         let mut dummy_total = 0;
         write_batch_to_db(
@@ -5113,7 +5199,7 @@ fn walk_package_dts(pkg_dir: &Path, nm_prefix: &str) -> Vec<(PathBuf, String)> {
     for entry in builder.build().filter_map(|e| e.ok()) {
         let path = entry.path();
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-            if name.ends_with(".d.ts") {
+            if name.ends_with(".d.ts") && is_source_file(&entry) {
                 // Map resolved path back to node_modules/... relative path
                 let sub_path = path.strip_prefix(pkg_dir).unwrap_or(path).to_string_lossy();
                 let rel_path = if sub_path.is_empty() || sub_path == "." {
@@ -5180,13 +5266,17 @@ pub fn index_node_modules_dts(conn: &mut Connection, root: &Path, progress: bool
 
     let mut total_count = 0;
     let root_path = db::normalize_root_for_storage(root);
+    let diagnostics = ParseDiagnostics::default();
     parse_and_write_in_order(
         conn,
         &dts_files,
         num_threads,
         chunk_size,
         &|(abs_path, rel_path): &(PathBuf, String)| {
-            let result = parse_dts_file(abs_path, rel_path, &root_path).ok();
+            let result = diagnostics.capture(
+                abs_path,
+                parse_dts_file(abs_path, rel_path, &root_path, &diagnostics),
+            );
             let c = parsed_global.fetch_add(1, Ordering::Relaxed) + 1;
             if progress && c % 1000 == 0 {
                 eprintln!("Parsed {} / {} .d.ts files...", c, total_files);
@@ -5197,6 +5287,7 @@ pub fn index_node_modules_dts(conn: &mut Connection, root: &Path, progress: bool
         |_| {},
     )?;
 
+    diagnostics.report(progress);
     if progress {
         eprintln!("Indexed {} .d.ts files from node_modules", total_count);
     }
@@ -5205,28 +5296,31 @@ pub fn index_node_modules_dts(conn: &mut Connection, root: &Path, progress: bool
 }
 
 /// Parse a .d.ts file with an explicit relative path (for pnpm store paths)
-fn parse_dts_file(file_path: &Path, rel_path: &str, root_path: &str) -> Result<ParsedFile> {
+fn parse_dts_file(
+    file_path: &Path,
+    rel_path: &str,
+    root_path: &str,
+    diagnostics: &ParseDiagnostics,
+) -> Result<ParsedFile> {
     let metadata = fs::metadata(file_path)?;
-    let mtime = metadata
+    let modified = metadata
         .modified()?
-        .duration_since(SystemTime::UNIX_EPOCH)?
-        .as_secs() as i64;
+        .duration_since(SystemTime::UNIX_EPOCH)?;
+    let mtime = modified.as_secs() as i64;
     let size = metadata.len() as i64;
 
-    if (size as u64) > max_file_size_bytes() {
+    let Some(content) = diagnostics.read_source(file_path, size)? else {
         return Ok(ParsedFile {
             rel_path: rel_path.to_string(),
             root_path: root_path.to_string(),
-            mtime,
+            mtime: metadata_only_mtime(modified),
             size,
             symbols: vec![],
             qualified_names: HashMap::new(),
             refs: vec![],
             words: None,
         });
-    }
-
-    let content = fs::read_to_string(file_path)?;
+    };
     // Symbols only: a .d.ts is indexed so that a library's exported types resolve,
     // and its internal references would otherwise dominate `usages`/`refs` output
     // for common names, pushing the project's own code past the result limit.
