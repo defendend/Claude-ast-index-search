@@ -525,3 +525,41 @@ fn failed_old_launcher_cannot_clear_a_newer_recovered_claim() {
     assert_eq!(state.worker_launches, 2);
     assert!(state.last_error.is_none());
 }
+
+#[test]
+fn update_reports_binary_inputs_and_keeps_real_failures_visible_until_repaired() {
+    let temp = TempDir::new().unwrap();
+    let (root, db_path) = project(&temp, "mixed");
+    let source = root.join("broken.ts");
+    fs::write(&source, b"// invalid text: caf\xe9\n\x1a").unwrap();
+    fs::write(root.join("audio.ts"), [0x47, 0, 0xff]).unwrap();
+    fs::write(root.join("model.proto"), "message Working {}\n").unwrap();
+    let update = || run(&root, &db_path, &["update"], &[]);
+    let dirty = || {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        ast_index::db::has_index_update_dirty(&conn).unwrap()
+    };
+    let mixed = update();
+    assert!(mixed.status.success());
+    let diagnostics = String::from_utf8_lossy(&mixed.stderr);
+    assert!(diagnostics.contains("1 binary"), "{diagnostics}");
+    assert!(diagnostics.contains("broken.ts"), "{diagnostics}");
+    assert!(diagnostics.contains("incomplete update"), "{diagnostics}");
+    assert!(dirty());
+    let healthy = run(&root, &db_path, &["symbol", "Working"], &[]);
+    assert!(healthy.status.success());
+    assert!(String::from_utf8_lossy(&healthy.stdout).contains("model.proto"));
+    let retry = update();
+    let diagnostics = String::from_utf8_lossy(&retry.stderr);
+    assert!(diagnostics.contains("Found 1 new/changed"), "{diagnostics}");
+    assert!(!String::from_utf8_lossy(&retry.stdout).contains("Index is up to date"));
+    assert!(dirty());
+
+    fs::write(&source, "export class Repaired {}\n").unwrap();
+    assert!(update().status.success());
+    assert!(!dirty());
+    let clean = update();
+    assert!(clean.status.success());
+    assert!(String::from_utf8_lossy(&clean.stderr).contains("Found 0 new/changed"));
+    assert!(String::from_utf8_lossy(&clean.stdout).contains("Index is up to date"));
+}

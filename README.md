@@ -58,9 +58,10 @@ ast-index update --background --debounce-ms 500
 
 Index-reading commands wait up to 30 seconds for an already queued generation
 (`AST_INDEX_UPDATE_WAIT_TIMEOUT_MS` overrides the limit). If the worker is
-still active, retry the query later. If the update was interrupted, run
-`ast-index update` once and retry. Queries never start a replacement worker
-or return stale results while the update is pending.
+still active, retry the query later. If a running worker was interrupted,
+run `ast-index update` once and retry. A worker that never acknowledged
+startup has a one-second launch grace period. Queries never start a
+replacement worker or return stale results while the update is pending.
 
 In monorepos with nested project markers, add `--walk-up` or
 `AST_INDEX_WALK_UP=1` to reuse the root index.
@@ -753,8 +754,14 @@ exclude:
 ### Unreleased
 
 - **Detect interrupted index updates** — queries report how to retry as soon
-  as they detect a stopped worker. A single `ast-index update` can recover
-  immediately, even during the first second after launch.
+  as they detect a stopped worker. Once a worker has acknowledged startup,
+  a single `ast-index update` can recover immediately after an interruption.
+- **Avoid retrying binary inputs on every update.** Directories with source
+  extensions are still traversed. Binary files such as MPEG-TS segments keep
+  a file record without symbols, so replacing them with source works on the
+  next update. Read and parse failures produce a count and one example.
+  After a partial update, queries can still use the index. It stays marked
+  dirty until a later update resolves the failures.
 
 ### 3.57.0
 

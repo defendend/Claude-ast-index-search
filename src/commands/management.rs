@@ -1275,7 +1275,11 @@ fn run_update_once(root: &Path, verbose: bool) -> Result<()> {
         exclude_matcher.as_ref(),
     )?;
 
-    if updated == 0 && deleted == 0 {
+    if updated != changed {
+        eprintln!(
+            "Warning: incomplete update ({updated} of {changed} files indexed, {deleted} deleted). Retry after resolving the reported errors."
+        );
+    } else if updated == 0 && deleted == 0 {
         println!("{}", "Index is up to date.".green());
     } else {
         println!(
