@@ -56,10 +56,14 @@ trailing-debounced refresh without losing edits that arrive during an update:
 ast-index update --background --debounce-ms 500
 ```
 
-Index-reading commands wait (with a bounded timeout) for an already queued
-generation, so they do not observe stale results. In monorepos with nested
-project markers, add `--walk-up` or `AST_INDEX_WALK_UP=1` to reuse the root
-index.
+Index-reading commands wait up to 30 seconds for an already queued generation
+(`AST_INDEX_UPDATE_WAIT_TIMEOUT_MS` overrides the limit). If the worker is
+still active, retry the query later. If the update was interrupted, run
+`ast-index update` once and retry. Queries never start a replacement worker
+or return stale results while the update is pending.
+
+In monorepos with nested project markers, add `--walk-up` or
+`AST_INDEX_WALK_UP=1` to reuse the root index.
 
 **Guides:** [User guide](https://github.com/defendend/Claude-ast-index-search/blob/main/USER_GUIDE.md)
 for everyday workflow;
@@ -745,6 +749,12 @@ exclude:
 ```
 
 ## Changelog
+
+### Unreleased
+
+- **Detect interrupted index updates** — queries report how to retry as soon
+  as they detect a stopped worker. A single `ast-index update` can recover
+  immediately, even during the first second after launch.
 
 ### 3.57.0
 
